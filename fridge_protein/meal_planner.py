@@ -139,7 +139,8 @@ def review_overrides(review_rows, documents, catalog):
 
 
 def recipe_plan(stock, target, candidates):
-    """Up to 24 candidates, 3 meals, beam width 32; hard stock/portion bounds."""
+    """All prepared candidates (single dishes and two-dish mixes), up to 3 meals,
+    beam width 32; hard stock/portion bounds."""
     if not candidates:
         fallback = make_plan(stock, target)
         fallback.update(kind="allocation_only", recipe_checks=[],
@@ -221,14 +222,92 @@ def recipe_plan(stock, target, candidates):
                     "계란 등은 조리 후 계량해 나눌 수 있습니다. 전체 영양 균형이나 감량 효과를 보장하지 않습니다."}
 
 
-def validate_plan(plan):
-    """Final hard gate: an LLM never bypasses stock or nutrient checks."""
-    for left in plan["leftovers"]:
-        used = sum(i["grams"] for m in plan["meals"] for i in m["items"] if i["food_id"] == left["food_id"])
-        if used < 0 or used > left["available_g"] + 1e-7:
+TOL = 1e-6
+
+
+def _same(a, b):
+    return math.isclose(a, b, rel_tol=1e-9, abs_tol=TOL)
+
+
+def _amount(value, label):
+    """A displayed number must be a finite, non-negative real number."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value < 0:
+        raise ValueError(f"{label} 값이 올바르지 않습니다.")
+    return float(value)
+
+
+def _kcal_total(values):
+    """Unknown energy stays unknown: one None makes the total None."""
+    values = list(values)
+    return None if any(v is None for v in values) else sum(values)
+
+
+def _same_kcal(a, b):
+    return (a is None and b is None) or (a is not None and b is not None and _same(a, b))
+
+
+def validate_plan(plan, catalog=None):
+    """Final hard gate: an LLM never bypasses stock or nutrient checks.
+
+    Every number the UI shows is recomputed here. Any mismatch raises ValueError,
+    which the UI shows as an error instead of displaying a wrong menu.
+    catalog (food_id -> Food) is optional; when given, each item's protein and
+    energy are recomputed from the nutrition data.
+    """
+    meals, leftovers = plan["meals"], plan["leftovers"]
+    target = plan.get("target") or {}
+    if target.get("meals") is not None and len(meals) != target["meals"]:
+        raise ValueError("끼니 수 검증 실패")
+
+    stock_ids = {left["food_id"] for left in leftovers}
+    for meal in meals:
+        for item in meal["items"]:
+            # An item missing from leftovers would be consumption nobody accounted for.
+            if item["food_id"] not in stock_ids:
+                raise ValueError("재고에 없는 재료 사용")
+            grams = _amount(item["grams"], "사용 중량")
+            protein = _amount(item["protein_g"], "재료 단백질")
+            if item["kcal"] is not None:
+                _amount(item["kcal"], "재료 열량")
+            food = (catalog or {}).get(item["food_id"])
+            if food is not None:
+                if not _same(protein, grams * food.protein_100g / 100):
+                    raise ValueError("재료 단백질 계산 검증 실패")
+                expected = None if food.kcal_100g is None else grams * food.kcal_100g / 100
+                if not _same_kcal(item["kcal"], expected):
+                    raise ValueError("재료 열량 계산 검증 실패")
+        if not _same(_amount(meal["protein_g"], "끼니 단백질"), sum(i["protein_g"] for i in meal["items"])):
+            raise ValueError("끼니 단백질 합계 검증 실패")
+        if meal["items"] and not _same_kcal(meal["kcal"], _kcal_total(i["kcal"] for i in meal["items"])):
+            raise ValueError("끼니 열량 합계 검증 실패")
+        if "deficit_g" in meal and target.get("meal_g") is not None:
+            if not _same(meal["deficit_g"], max(0, target["meal_g"] - meal["protein_g"])):
+                raise ValueError("끼니 부족량 검증 실패")
+        if meal.get("components"):
+            # Per-dish amounts shown when a card is expanded must add up to the card total.
+            for item in meal["items"]:
+                parts = [p for c in meal["components"] for p in c["items"] if p["food_id"] == item["food_id"]]
+                if not _same(sum(p["grams"] for p in parts), item["grams"]):
+                    raise ValueError("요리별 분량 합계 검증 실패")
+                if not _same(sum(p["protein_g"] for p in parts), item["protein_g"]):
+                    raise ValueError("요리별 단백질 합계 검증 실패")
+
+    for left in leftovers:
+        available = _amount(left["available_g"], "보유량")
+        left_g = _amount(left["left_g"], "남은 재고")
+        used = sum(i["grams"] for m in meals for i in m["items"] if i["food_id"] == left["food_id"])
+        if used > available + 1e-7:
             raise ValueError("재고 검증 실패")
-        if not math.isclose(used + left["left_g"], left["available_g"], abs_tol=1e-6):
+        if not math.isclose(used + left_g, available, abs_tol=TOL):
             raise ValueError("재고 합계 검증 실패")
-    if not math.isclose(sum(m["protein_g"] for m in plan["meals"]), plan["protein_g"], abs_tol=1e-6):
+        if "used_g" in left and not math.isclose(left["used_g"], used, abs_tol=TOL):
+            raise ValueError("사용량 표시 검증 실패")
+
+    if not _same(_amount(plan["protein_g"], "하루 단백질"), sum(m["protein_g"] for m in meals)):
         raise ValueError("단백질 합계 검증 실패")
+    if not _same_kcal(plan["kcal"], _kcal_total(m["kcal"] for m in meals)):
+        raise ValueError("하루 열량 합계 검증 실패")
+    if target.get("daily_g") is not None and "deficit_g" in plan:
+        if not _same(plan["deficit_g"], max(0, target["daily_g"] - plan["protein_g"])):
+            raise ValueError("하루 부족량 검증 실패")
     return plan

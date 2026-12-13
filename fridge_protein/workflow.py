@@ -56,7 +56,7 @@ def build_graph(model=None):
     graph.add_node('check_recipe_ingredients', prepare)
     graph.add_node('allocate_recipe_portions', lambda s: {
         'plan': recipe_plan(s['stock'], s['target'], s['candidates'])})
-    graph.add_node('validate_stock', lambda s: {'plan': validate_plan(s['plan'])})
+    graph.add_node('validate_stock', lambda s: {'plan': validate_plan(s['plan'], s['catalog'])})
     def explanation(s, use_llm):
         ids = {rid for m in s['plan']['meals'] for rid in m.get('source_ids',[m.get('recipe_id')])}
         docs = ([d for d in s['documents'] if d.metadata['id'] in ids]

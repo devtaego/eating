@@ -93,4 +93,6 @@ def combine_candidates(base):
                     'title':' + '.join(x['title'] for x in group),'url':group[0]['url'],
                     'amounts':amounts,'protein_g':1.0,'components':parts,
                     'metadata':{'components':parts}})
-    return result[:60]
+    # No silent truncation: a cut-off list would drop every pair that includes
+    # a newly added recipe. n recipes -> n + C(n,2)*19 candidates.
+    return result
